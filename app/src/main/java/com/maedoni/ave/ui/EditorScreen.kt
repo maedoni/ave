@@ -1,8 +1,6 @@
 package com.maedoni.ave.ui
 
 import android.graphics.Color as AndroidColor
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -53,7 +51,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
 import com.maedoni.ave.EditorViewModel
-import com.maedoni.ave.SaveTarget
+import android.os.SystemClock
+import com.maedoni.ave.EditMode
+import com.maedoni.ave.formatElapsed
 import com.maedoni.ave.formatTime
 import kotlinx.coroutines.delay
 
@@ -64,6 +64,7 @@ private enum class Tool { CUT, MASK, VOICE }
 fun EditorScreen(vm: EditorViewModel, onPickNew: () -> Unit) {
     var position by remember { mutableLongStateOf(0L) }
     var sourcePos by remember { mutableLongStateOf(0L) }
+    var nowMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     var playing by remember { mutableStateOf(false) }
     var tool by remember { mutableStateOf(Tool.CUT) }
     var showExport by remember { mutableStateOf(false) }
@@ -72,15 +73,10 @@ fun EditorScreen(vm: EditorViewModel, onPickNew: () -> Unit) {
         while (true) {
             position = vm.globalPositionMs()
             sourcePos = vm.sourcePositionMs()
+            nowMs = SystemClock.elapsedRealtime()
             playing = vm.player.isPlaying
             delay(33)
         }
-    }
-
-    val saveLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("video/mp4")
-    ) { uri ->
-        if (uri != null) vm.export(uri)
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -91,7 +87,24 @@ fun EditorScreen(vm: EditorViewModel, onPickNew: () -> Unit) {
         ) {
             TextButton(onClick = onPickNew) { Text("다른 영상", color = Muted) }
             Spacer(Modifier.weight(1f))
+            ModeToggle(vm)
+            Spacer(Modifier.weight(1f))
             Button(onClick = { showExport = true }) { Text("만들기") }
+        }
+
+        // 분석 진행 (어느 탭에 있든 보이게)
+        vm.analysisProgress?.let { p ->
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "분석 중 ${(p * 100).toInt()}% · ${formatElapsed(nowMs - vm.workStartedAt)} · 앱을 내려도 계속돼요",
+                    color = Color.White, fontSize = 12.sp, modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = vm::cancelAnalysis) { Text("취소", color = Muted, fontSize = 12.sp) }
+            }
+            LinearProgressIndicator(progress = { p }, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp))
         }
 
         // 미리보기
@@ -106,7 +119,13 @@ fun EditorScreen(vm: EditorViewModel, onPickNew: () -> Unit) {
                 },
                 modifier = Modifier.fillMaxSize(),
             )
-            if (vm.settings.maskFaces && vm.faceAnalyzed) {
+            if (vm.segments.isEmpty()) {
+                Text(
+                    if (vm.mode == EditMode.TEASER) "미리보기판이 비어 있어요\n가리기 탭에서 분석하기를 먼저 해 주세요" else "",
+                    color = Muted, fontSize = 13.sp, modifier = Modifier.align(Alignment.Center),
+                )
+            }
+            if (vm.settings.maskFaces && vm.analyzed) {
                 MaskOverlay(vm = vm, sourceMs = sourcePos)
             }
             // 화면 탭 = 재생/정지
@@ -141,7 +160,18 @@ fun EditorScreen(vm: EditorViewModel, onPickNew: () -> Unit) {
 
         // 도구 상세
         when (tool) {
-            Tool.CUT -> ToolRow(
+            Tool.CUT -> Column {
+                if (vm.mode == EditMode.TEASER && vm.analyzed) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("자동으로 뽑은 ${vm.segments.size}컷 · 직접 다듬어도 돼요", color = Muted, fontSize = 12.sp)
+                        Spacer(Modifier.weight(1f))
+                        TextButton(onClick = vm::regenerateTeaser) { Text("다시 뽑기", color = Accent, fontSize = 12.sp) }
+                    }
+                }
+                ToolRow(
                 listOf(
                     "나누기" to vm::split,
                     "앞 자르기" to vm::trimFront,
@@ -151,6 +181,7 @@ fun EditorScreen(vm: EditorViewModel, onPickNew: () -> Unit) {
                 undoEnabled = vm.canUndo,
                 onUndo = vm::undo,
             )
+            }
             Tool.MASK -> MaskTool(vm)
             Tool.VOICE -> ComingSoon("목소리 변환은 3단계에서 추가돼요")
         }
@@ -174,11 +205,7 @@ fun EditorScreen(vm: EditorViewModel, onPickNew: () -> Unit) {
             onDismiss = { showExport = false },
             onStart = {
                 showExport = false
-                if (vm.settings.saveTarget == SaveTarget.PICK) {
-                    saveLauncher.launch(vm.settings.fileName.ifBlank { "ave" } + ".mp4")
-                } else {
-                    vm.export(null)
-                }
+                vm.startExport()
             },
         )
     }
@@ -186,12 +213,19 @@ fun EditorScreen(vm: EditorViewModel, onPickNew: () -> Unit) {
     vm.exportProgress?.let { p ->
         AlertDialog(
             onDismissRequest = {},
-            title = { Text("만드는 중… $p%") },
+            title = { Text("${vm.exportLabel} 만드는 중… $p%") },
             text = {
-                LinearProgressIndicator(
-                    progress = { p / 100f },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Column {
+                    LinearProgressIndicator(
+                        progress = { p / 100f },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "${formatElapsed(nowMs - vm.workStartedAt)} 경과 · 앱을 내려도 계속돼요",
+                        color = Muted, fontSize = 12.sp,
+                    )
+                }
             },
             confirmButton = {},
             dismissButton = { TextButton(onClick = vm::cancelExport) { Text("취소") } },
@@ -340,22 +374,17 @@ private fun MaskTool(vm: EditorViewModel) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
         when {
             progress != null -> {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("얼굴 찾는 중… ${(progress * 100).toInt()}%", color = Color.White, fontSize = 13.sp)
-                    Spacer(Modifier.weight(1f))
-                    TextButton(onClick = vm::cancelAnalysis) { Text("취소", color = Muted) }
-                }
-                LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                Text("분석이 끝나면 여기서 얼굴을 켜고 끌 수 있어요", color = Muted, fontSize = 12.sp)
             }
-            !vm.faceAnalyzed -> {
+            !vm.analyzed -> {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        "영상 전체에서 얼굴을 찾아\n따라다니는 모자이크를 씌워요",
+                        "얼굴 모자이크 + 미리보기판 장면을\n한 번에 분석해요 (폰 안에서)",
                         color = Muted,
                         fontSize = 12.sp,
                         modifier = Modifier.weight(1f),
                     )
-                    Button(onClick = vm::analyzeFaces) { Text("얼굴 찾기") }
+                    Button(onClick = vm::analyze) { Text("분석하기") }
                 }
             }
             else -> {
@@ -366,7 +395,7 @@ private fun MaskTool(vm: EditorViewModel) {
                     TextButton(onClick = { vm.setAllTracks(!allOn) }) {
                         Text(if (allOn) "모두 끄기" else "모두 켜기", color = Accent, fontSize = 12.sp)
                     }
-                    TextButton(onClick = vm::analyzeFaces) { Text("다시 찾기", color = Muted, fontSize = 12.sp) }
+                    TextButton(onClick = vm::analyze) { Text("다시 분석", color = Muted, fontSize = 12.sp) }
                 }
                 Row(
                     Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -385,6 +414,26 @@ private fun MaskTool(vm: EditorViewModel) {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModeToggle(vm: EditorViewModel) {
+    Row(
+        Modifier.clip(RoundedCornerShape(20.dp)).background(Surface2),
+    ) {
+        EditMode.entries.forEach { m ->
+            val selected = vm.mode == m
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(if (selected) Accent else Color.Transparent)
+                    .pointerInput(m) { detectTapGestures { vm.switchMode(m) } }
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
+            ) {
+                Text(m.label, color = if (selected) Color.Black else Muted, fontSize = 13.sp)
             }
         }
     }

@@ -5,6 +5,8 @@ data class Segment(val startMs: Long, val endMs: Long) {
     val lengthMs: Long get() = endMs - startMs
 }
 
+enum class EditMode(val label: String) { FULL("풀버전"), TEASER("미리보기판") }
+
 enum class Resolution(val label: String, val shortSide: Int?) {
     ORIGINAL("원본", null),
     P1080("1080p", 1080),
@@ -20,7 +22,13 @@ enum class Quality(val label: String, val bitsPerPixel: Float) {
 
 enum class SaveTarget(val label: String) {
     GALLERY("갤러리 (Movies/Ave)"),
-    PICK("직접 위치 선택 (갤러리에 안 보이게)"),
+    FOLDER("내가 고른 폴더 (갤러리에 안 보이게)"),
+}
+
+enum class OutputVersion(val label: String) {
+    FULL("풀버전"),
+    TEASER("미리보기판"),
+    BOTH("둘 다"),
 }
 
 data class ExportSettings(
@@ -29,6 +37,8 @@ data class ExportSettings(
     val keepAudio: Boolean = true,
     val maskFaces: Boolean = true,
     val saveTarget: SaveTarget = SaveTarget.GALLERY,
+    val folderUri: String? = null,
+    val version: OutputVersion = OutputVersion.FULL,
     val fileName: String = "",
 )
 
@@ -48,8 +58,14 @@ fun bitrateFor(w: Int, h: Int, quality: Quality): Int =
 
 fun formatTime(ms: Long): String {
     val totalSec = (ms.coerceAtLeast(0) / 1000)
-    val m = totalSec / 60
+    val h = totalSec / 3600
+    val m = (totalSec % 3600) / 60
     val s = totalSec % 60
     val tenth = (ms.coerceAtLeast(0) % 1000) / 100
-    return "%d:%02d.%d".format(m, s, tenth)
+    return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d.%d".format(m, s, tenth)
+}
+
+fun formatElapsed(ms: Long): String {
+    val sec = ms / 1000
+    return if (sec >= 60) "${sec / 60}분 ${sec % 60}초" else "${sec}초"
 }

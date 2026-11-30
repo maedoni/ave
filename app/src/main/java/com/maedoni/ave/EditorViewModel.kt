@@ -2,8 +2,12 @@ package com.maedoni.ave
 
 import android.app.Application
 import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.SystemClock
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.annotation.OptIn
 import androidx.compose.runtime.getValue
@@ -32,10 +36,15 @@ import androidx.media3.transformer.VideoEncoderSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 private const val MIN_PIECE_MS = 100L
 
@@ -43,6 +52,7 @@ private const val MIN_PIECE_MS = 100L
 class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     val player: ExoPlayer = ExoPlayer.Builder(app).build()
+    private val prefs = app.getSharedPreferences("ave", Context.MODE_PRIVATE)
 
     var sourceUri by mutableStateOf<Uri?>(null)
         private set
@@ -54,35 +64,61 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         private set
     private var rotation = 0
 
-    // 얼굴 가리기
-    var faceTracks by mutableStateOf<List<FaceTrack>>(emptyList())
+    // ---------- 타임라인 (풀버전 / 미리보기판) ----------
+    var mode by mutableStateOf(EditMode.FULL)
         private set
-    var faceAnalyzed by mutableStateOf(false)
+    var fullSegments by mutableStateOf<List<Segment>>(emptyList())
         private set
-    var analysisProgress by mutableStateOf<Float?>(null)
+    var teaserSegments by mutableStateOf<List<Segment>>(emptyList())
         private set
-    private var analysisJob: Job? = null
-    var maskTimeline: MaskTimeline = MaskTimeline(emptyList())
-        private set
+    val segments: List<Segment>
+        get() = if (mode == EditMode.FULL) fullSegments else teaserSegments
 
-    var segments by mutableStateOf<List<Segment>>(emptyList())
-        private set
+    private fun setSegments(v: List<Segment>) {
+        if (mode == EditMode.FULL) fullSegments = v else teaserSegments = v
+    }
+
     private val undoStack = ArrayDeque<List<Segment>>()
     var canUndo by mutableStateOf(false)
         private set
 
-    var settings by mutableStateOf(ExportSettings())
+    // ---------- 분석 ----------
+    var analysis by mutableStateOf<AnalysisResult?>(null)
+        private set
+    val analyzed: Boolean get() = analysis != null
+    var faceTracks by mutableStateOf<List<FaceTrack>>(emptyList())
+        private set
+    var maskTimeline: MaskTimeline = MaskTimeline(emptyList())
+        private set
+    var analysisProgress by mutableStateOf<Float?>(null)
+        private set
+    var workStartedAt by mutableLongStateOf(0L)
+        private set
+    private var analysisJob: Job? = null
+
+    // ---------- 내보내기 ----------
+    private var _settings by mutableStateOf(loadSettings())
+    var settings: ExportSettings
+        get() = _settings
+        set(v) { _settings = v; saveSettings(v) }
     var exportProgress by mutableStateOf<Int?>(null)
         private set
+    var exportLabel by mutableStateOf("")
+        private set
+    private var exportJob: Job? = null
+
     var message by mutableStateOf<String?>(null)
 
-    private var transformer: Transformer? = null
-
     val totalMs: Long get() = segments.sumOf { it.lengthMs }
+    val busy: Boolean get() = analysisJob != null || exportJob != null
+
+    /** 화면용 (상태 값 기반이라 바뀌면 다시 그려짐) */
+    fun busyForUi(): Boolean = analysisProgress != null || exportProgress != null
 
     // ---------- 불러오기 ----------
 
     fun load(uri: Uri) {
+        if (busy) { message = "작업이 끝난 뒤에 바꿀 수 있어요"; return }
         val r = MediaMetadataRetriever()
         try {
             r.setDataSource(getApplication(), uri)
@@ -97,13 +133,15 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             sourceUri = uri
             sourceDurationMs = dur
             rotation = ((rot % 360) + 360) % 360 / 90 * 90
-            if (rot == 90 || rot == 270) {
+            if (rotation == 90 || rotation == 270) {
                 displayWidth = h; displayHeight = w
             } else {
                 displayWidth = w; displayHeight = h
             }
-            segments = listOf(Segment(0, dur))
-            resetFaces()
+            mode = EditMode.FULL
+            fullSegments = listOf(Segment(0, dur))
+            teaserSegments = emptyList()
+            resetAnalysis()
             undoStack.clear()
             canUndo = false
             settings = settings.copy(fileName = "ave_" + System.currentTimeMillis() / 1000)
@@ -116,11 +154,13 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun close() {
-        resetFaces()
+        if (busy) { message = "작업 중에는 닫을 수 없어요"; return }
+        resetAnalysis()
         player.stop()
         player.clearMediaItems()
         sourceUri = null
-        segments = emptyList()
+        fullSegments = emptyList()
+        teaserSegments = emptyList()
     }
 
     // ---------- 재생 / 위치 ----------
@@ -137,13 +177,17 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             .build()
 
     private fun rebuildPlayer(globalMs: Long) {
-        if (sourceUri == null || segments.isEmpty()) return
+        if (sourceUri == null) return
+        if (segments.isEmpty()) {
+            player.stop()
+            player.clearMediaItems()
+            return
+        }
         val (idx, off) = locate(globalMs)
         player.setMediaItems(segments.map(::mediaItemFor), idx, off)
         player.prepare()
     }
 
-    /** 편집된 타임라인 위치 → (구간 번호, 구간 안 위치) */
     private fun locate(globalMs: Long): Pair<Int, Long> {
         var rest = globalMs.coerceIn(0, (totalMs - 1).coerceAtLeast(0))
         segments.forEachIndexed { i, s ->
@@ -161,7 +205,6 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         return before + player.currentPosition.coerceIn(0, segments[idx].lengthMs)
     }
 
-    /** 재생 위치의 원본 영상 기준 시각 */
     fun sourcePositionMs(): Long {
         if (segments.isEmpty()) return 0
         val idx = player.currentMediaItemIndex.coerceIn(0, segments.lastIndex)
@@ -175,6 +218,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun togglePlay() {
+        if (segments.isEmpty()) return
         if (player.isPlaying) {
             player.pause()
         } else {
@@ -183,18 +227,47 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun switchMode(m: EditMode) {
+        if (m == mode) return
+        if (m == EditMode.TEASER && teaserSegments.isEmpty()) {
+            if (!analyzed) {
+                message = "먼저 '분석하기'를 해 주세요 (가리기 탭)"
+            } else {
+                teaserSegments = buildTeaser()
+                if (teaserSegments.isEmpty()) message = "뚜렷한 장면을 찾지 못했어요"
+            }
+        }
+        player.pause()
+        mode = m
+        undoStack.clear()
+        canUndo = false
+        rebuildPlayer(0)
+    }
+
+    private fun buildTeaser(): List<Segment> {
+        val a = analysis ?: return emptyList()
+        return TeaserBuilder.build(fullSegments, sourceDurationMs, a)
+    }
+
+    fun regenerateTeaser() {
+        if (!analyzed) return
+        val next = buildTeaser()
+        if (mode == EditMode.TEASER) commit(next, 0) else teaserSegments = next
+        message = if (next.isEmpty()) "뚜렷한 장면을 찾지 못했어요" else "미리보기판을 다시 뽑았어요 (${next.size}컷)"
+    }
+
     // ---------- 컷편집 ----------
 
     private fun commit(newSegments: List<Segment>, keepGlobalMs: Long) {
         undoStack.addLast(segments)
         if (undoStack.size > 50) undoStack.removeFirst()
         canUndo = true
-        segments = newSegments
+        setSegments(newSegments)
         rebuildPlayer(keepGlobalMs)
     }
 
-    /** 재생 위치에서 구간을 둘로 나눈다 */
     fun split() {
+        if (segments.isEmpty()) return
         val g = globalPositionMs()
         val (i, off) = locate(g)
         val s = segments[i]
@@ -203,40 +276,34 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val cut = s.startMs + off
-        val next = segments.toMutableList().apply {
+        commit(segments.toMutableList().apply {
             set(i, Segment(s.startMs, cut))
             add(i + 1, Segment(cut, s.endMs))
-        }
-        commit(next, g)
+        }, g)
     }
 
-    /** 현재 구간의 시작~재생 위치를 잘라낸다 */
     fun trimFront() {
+        if (segments.isEmpty()) return
         val g = globalPositionMs()
         val (i, off) = locate(g)
         val s = segments[i]
         if (off < MIN_PIECE_MS || s.lengthMs - off < MIN_PIECE_MS) {
-            message = "자를 부분이 너무 짧아요"
-            return
+            message = "자를 부분이 너무 짧아요"; return
         }
-        val next = segments.toMutableList().apply { set(i, Segment(s.startMs + off, s.endMs)) }
-        commit(next, g - off)
+        commit(segments.toMutableList().apply { set(i, Segment(s.startMs + off, s.endMs)) }, g - off)
     }
 
-    /** 현재 구간의 재생 위치~끝을 잘라낸다 */
     fun trimBack() {
+        if (segments.isEmpty()) return
         val g = globalPositionMs()
         val (i, off) = locate(g)
         val s = segments[i]
         if (off < MIN_PIECE_MS || s.lengthMs - off < MIN_PIECE_MS) {
-            message = "자를 부분이 너무 짧아요"
-            return
+            message = "자를 부분이 너무 짧아요"; return
         }
-        val next = segments.toMutableList().apply { set(i, Segment(s.startMs, s.startMs + off)) }
-        commit(next, g - off)
+        commit(segments.toMutableList().apply { set(i, Segment(s.startMs, s.startMs + off)) }, g - off)
     }
 
-    /** 재생 위치가 속한 구간 전체를 지운다 */
     fun deleteSegment() {
         if (segments.size <= 1) {
             message = "구간이 하나뿐이라 지울 수 없어요. 먼저 나누기를 해 주세요"
@@ -244,25 +311,24 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         }
         val (i, _) = locate(globalPositionMs())
         val before = segments.take(i).sumOf { it.lengthMs }
-        val next = segments.toMutableList().apply { removeAt(i) }
-        commit(next, before)
+        commit(segments.toMutableList().apply { removeAt(i) }, before)
     }
 
     fun undo() {
         val prev = undoStack.removeLastOrNull() ?: return
         canUndo = undoStack.isNotEmpty()
         val g = globalPositionMs()
-        segments = prev
+        setSegments(prev)
         rebuildPlayer(g)
     }
 
-    // ---------- 얼굴 가리기 ----------
+    // ---------- 분석 (얼굴 + 움직임 + 소리, 한 번에) ----------
 
-    private fun resetFaces() {
+    private fun resetAnalysis() {
         analysisJob?.cancel()
         analysisJob = null
         analysisProgress = null
-        faceAnalyzed = false
+        analysis = null
         setTracks(emptyList())
     }
 
@@ -271,33 +337,62 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         maskTimeline = MaskTimeline(list)
     }
 
-    fun analyzeFaces() {
+    fun analyze() {
         val uri = sourceUri ?: return
-        if (analysisJob != null) return
+        if (busy) return
         player.pause()
+        val app = getApplication<Application>()
         analysisProgress = 0f
+        workStartedAt = SystemClock.elapsedRealtime()
+        WorkService.begin(app, "분석 중")
         analysisJob = viewModelScope.launch {
+            var vp = 0f
+            var ap = 0f
+            fun report() {
+                val p = vp * 0.85f + ap * 0.15f
+                analysisProgress = p
+                WorkService.update("분석 중", (p * 100).toInt())
+            }
             try {
-                val tracks = FaceAnalyzer.analyze(
-                    getApplication(), uri, rotation, displayWidth, displayHeight, sourceDurationMs,
-                ) { p -> analysisProgress = p }
-                setTracks(tracks.sortedByDescending { it.durationMs }
-                    .mapIndexed { i, t -> t.copy(id = i + 1) })
-                faceAnalyzed = true
-                message = if (tracks.isEmpty()) "얼굴을 찾지 못했어요" else "얼굴 ${tracks.size}개를 찾았어요"
+                val video = async {
+                    VideoAnalyzer.analyze(
+                        app, uri, rotation, displayWidth, displayHeight, sourceDurationMs,
+                    ) { p -> vp = p; report() }
+                }
+                val audio = async {
+                    try {
+                        AudioAnalyzer.analyze(app, uri, sourceDurationMs) { p -> ap = p; report() }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        FloatArray(0) // 소리 분석 실패해도 움직임만으로 진행
+                    }
+                }
+                val (tracks, mt, mv) = video.await()
+                val voice = audio.await()
+                val numbered = tracks.sortedByDescending { it.durationMs }
+                    .mapIndexed { i, t -> t.copy(id = i + 1) }
+                val result = AnalysisResult(numbered, mt, mv, voice)
+                analysis = result
+                setTracks(numbered)
+                teaserSegments = TeaserBuilder.build(fullSegments, sourceDurationMs, result)
+                val took = formatElapsed(SystemClock.elapsedRealtime() - workStartedAt)
+                message = "분석 끝 ($took) · 얼굴 ${numbered.size}개 · 미리보기 ${teaserSegments.size}컷"
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                message = "얼굴 찾기 실패: ${e.message}"
+                message = "분석 실패: ${e.message}"
             } finally {
                 analysisProgress = null
                 analysisJob = null
+                WorkService.end()
             }
         }
     }
 
     fun cancelAnalysis() {
         analysisJob?.cancel()
+        message = "분석을 취소했어요"
     }
 
     fun setTrackEnabled(id: Int, enabled: Boolean) {
@@ -310,7 +405,6 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     fun jumpToTrack(id: Int) {
         val t = faceTracks.firstOrNull { it.id == id } ?: return
-        // 원본 시각 → 편집된 타임라인 위치 (잘려 나간 곳이면 가장 가까운 남은 구간)
         var acc = 0L
         for (s in segments) {
             if (t.firstMs < s.endMs) {
@@ -321,36 +415,137 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ---------- 설정 저장 ----------
+
+    private fun loadSettings(): ExportSettings {
+        fun <T : Enum<T>> e(key: String, values: Array<T>, def: T): T =
+            values.firstOrNull { it.name == prefs.getString(key, null) } ?: def
+        return ExportSettings(
+            resolution = e("res", Resolution.entries.toTypedArray(), Resolution.ORIGINAL),
+            quality = e("q", Quality.entries.toTypedArray(), Quality.NORMAL),
+            keepAudio = prefs.getBoolean("audio", true),
+            maskFaces = prefs.getBoolean("mask", true),
+            saveTarget = e("target", SaveTarget.entries.toTypedArray(), SaveTarget.GALLERY),
+            folderUri = prefs.getString("folder", null),
+            version = e("ver", OutputVersion.entries.toTypedArray(), OutputVersion.FULL),
+        )
+    }
+
+    private fun saveSettings(s: ExportSettings) {
+        prefs.edit()
+            .putString("res", s.resolution.name)
+            .putString("q", s.quality.name)
+            .putBoolean("audio", s.keepAudio)
+            .putBoolean("mask", s.maskFaces)
+            .putString("target", s.saveTarget.name)
+            .putString("folder", s.folderUri)
+            .putString("ver", s.version.name)
+            .apply()
+    }
+
+    fun setFolder(uri: Uri) {
+        try {
+            getApplication<Application>().contentResolver.takePersistableUriPermission(
+                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+            )
+        } catch (_: Exception) {}
+        settings = settings.copy(folderUri = uri.toString(), saveTarget = SaveTarget.FOLDER)
+    }
+
     // ---------- 내보내기 ----------
 
     fun outputSizeNow(): Pair<Int, Int> = outputSize(displayWidth, displayHeight, settings.resolution)
 
-    fun estimatedMb(): Float {
-        val (w, h) = outputSizeNow()
-        val videoBits = bitrateFor(w, h, settings.quality).toDouble()
-        val audioBits = if (settings.keepAudio) 128_000.0 else 0.0
-        return ((videoBits + audioBits) * totalMs / 1000.0 / 8.0 / 1_000_000.0).toFloat()
+    private fun segmentsFor(v: OutputVersion): List<List<Segment>> = when (v) {
+        OutputVersion.FULL -> listOf(fullSegments)
+        OutputVersion.TEASER -> listOf(teaserSegments)
+        OutputVersion.BOTH -> listOf(fullSegments, teaserSegments)
     }
 
-    /** target이 null이면 갤러리에 저장, 아니면 사용자가 고른 위치에 저장 */
-    fun export(target: Uri?) {
-        if (sourceUri == null || segments.isEmpty() || exportProgress != null) return
+    fun estimatedMb(): Float {
+        val (w, h) = outputSizeNow()
+        val bits = bitrateFor(w, h, settings.quality).toDouble() + if (settings.keepAudio) 128_000.0 else 0.0
+        val ms = segmentsFor(settings.version).sumOf { list -> list.sumOf { it.lengthMs } }
+        return (bits * ms / 1000.0 / 8.0 / 1_000_000.0).toFloat()
+    }
+
+    fun startExport() {
+        if (sourceUri == null || busy) return
+        val s = settings
+        if (s.version != OutputVersion.FULL && teaserSegments.isEmpty()) {
+            message = "미리보기판이 비어 있어요. 분석 후 미리보기판 탭을 확인해 주세요"
+            return
+        }
+        if (s.saveTarget == SaveTarget.FOLDER && s.folderUri == null) {
+            message = "저장할 폴더를 먼저 골라 주세요"
+            return
+        }
         player.pause()
         val app = getApplication<Application>()
-        val s = settings
-        val outFile = File(app.cacheDir, "export_${System.currentTimeMillis()}.mp4")
+        val base = s.fileName.ifBlank { "ave_" + System.currentTimeMillis() / 1000 }
+        val jobs = when (s.version) {
+            OutputVersion.FULL -> listOf(Triple("풀버전", fullSegments, base))
+            OutputVersion.TEASER -> listOf(Triple("미리보기판", teaserSegments, "${base}_preview"))
+            OutputVersion.BOTH -> listOf(
+                Triple("풀버전", fullSegments, base),
+                Triple("미리보기판", teaserSegments, "${base}_preview"),
+            )
+        }
+        workStartedAt = SystemClock.elapsedRealtime()
+        exportProgress = 0
+        WorkService.begin(app, "만드는 중")
+        exportJob = viewModelScope.launch {
+            var saved = 0
+            try {
+                jobs.forEachIndexed { i, (label, segs, name) ->
+                    exportLabel = if (jobs.size > 1) "$label (${i + 1}/${jobs.size})" else label
+                    val out = File(app.cacheDir, "export_${System.currentTimeMillis()}.mp4")
+                    try {
+                        runTransformer(segs, s, out) { p ->
+                            exportProgress = p
+                            WorkService.update("만드는 중 · $exportLabel", p)
+                        }
+                        if (saveOutput(out, s, name)) saved++
+                    } finally {
+                        out.delete()
+                    }
+                }
+                val took = formatElapsed(SystemClock.elapsedRealtime() - workStartedAt)
+                message = if (saved == jobs.size) "저장했어요 ✓ ($took)" else "일부 저장에 실패했어요"
+            } catch (e: CancellationException) {
+                message = "취소했어요"
+                throw e
+            } catch (e: ExportException) {
+                message = "만들기 실패: ${e.errorCodeName}"
+            } catch (e: Exception) {
+                message = "만들기 실패: ${e.message}"
+            } finally {
+                exportProgress = null
+                exportJob = null
+                WorkService.end()
+            }
+        }
+    }
 
+    fun cancelExport() {
+        exportJob?.cancel()
+    }
+
+    private suspend fun runTransformer(
+        segs: List<Segment>,
+        s: ExportSettings,
+        outFile: File,
+        onProgress: (Int) -> Unit,
+    ) {
+        val app = getApplication<Application>()
         val (w, h) = outputSizeNow()
         val videoEffects: List<Effect> =
             if (s.resolution.shortSide != null && (w != displayWidth || h != displayHeight)) {
                 listOf(Presentation.createForWidthAndHeight(w, h, Presentation.LAYOUT_SCALE_TO_FIT))
-            } else {
-                emptyList()
-            }
-
+            } else emptyList()
         val mask = maskTimeline
-        val useMask = s.maskFaces && faceAnalyzed && !mask.isEmpty
-        val edited = segments.map { seg ->
+        val useMask = s.maskFaces && analyzed && !mask.isEmpty
+        val edited = segs.map { seg ->
             val effects: List<Effect> =
                 if (useMask) listOf<Effect>(MosaicEffect(seg.startMs, mask)) + videoEffects else videoEffects
             EditedMediaItem.Builder(mediaItemFor(seg))
@@ -359,71 +554,66 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 .build()
         }
         val composition = Composition.Builder(EditedMediaItemSequence(edited)).build()
-
         val encoderFactory = DefaultEncoderFactory.Builder(app)
             .setRequestedVideoEncoderSettings(
                 VideoEncoderSettings.Builder().setBitrate(bitrateFor(w, h, s.quality)).build()
             )
             .build()
 
-        val t = Transformer.Builder(app)
-            .setVideoMimeType(MimeTypes.VIDEO_H264)
-            .setEncoderFactory(encoderFactory)
-            .addListener(object : Transformer.Listener {
-                override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                    viewModelScope.launch {
-                        val ok = saveOutput(outFile, s, target)
-                        exportProgress = null
-                        transformer = null
-                        message = if (ok) "저장했어요 ✓" else "저장에 실패했어요"
-                    }
-                }
-
-                override fun onError(
-                    composition: Composition,
-                    exportResult: ExportResult,
-                    exportException: ExportException,
-                ) {
-                    outFile.delete()
-                    exportProgress = null
-                    transformer = null
-                    message = "만들기 실패: ${exportException.errorCodeName}"
-                }
-            })
-            .build()
-
-        transformer = t
-        exportProgress = 0
-        t.start(composition, outFile.absolutePath)
-
-        viewModelScope.launch {
+        var transformer: Transformer? = null
+        val poll = viewModelScope.launch {
             val holder = ProgressHolder()
-            while (transformer === t) {
-                if (t.getProgress(holder) == Transformer.PROGRESS_STATE_AVAILABLE) {
-                    exportProgress = holder.progress
+            while (isActive) {
+                val t = transformer
+                if (t != null && t.getProgress(holder) == Transformer.PROGRESS_STATE_AVAILABLE) {
+                    onProgress(holder.progress)
                 }
-                delay(200)
+                delay(300)
             }
+        }
+        try {
+            suspendCancellableCoroutine<Unit> { cont ->
+                val t = Transformer.Builder(app)
+                    .setVideoMimeType(MimeTypes.VIDEO_H264)
+                    .setEncoderFactory(encoderFactory)
+                    .addListener(object : Transformer.Listener {
+                        override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                            if (cont.isActive) cont.resume(Unit)
+                        }
+
+                        override fun onError(
+                            composition: Composition,
+                            exportResult: ExportResult,
+                            exportException: ExportException,
+                        ) {
+                            if (cont.isActive) cont.resumeWithException(exportException)
+                        }
+                    })
+                    .build()
+                transformer = t
+                cont.invokeOnCancellation { t.cancel() }
+                t.start(composition, outFile.absolutePath)
+            }
+        } finally {
+            poll.cancel()
         }
     }
 
-    fun cancelExport() {
-        transformer?.cancel()
-        transformer = null
-        exportProgress = null
-        message = "취소했어요"
-    }
-
-    private suspend fun saveOutput(file: File, s: ExportSettings, target: Uri?): Boolean =
+    private suspend fun saveOutput(file: File, s: ExportSettings, name: String): Boolean =
         withContext(Dispatchers.IO) {
             val resolver = getApplication<Application>().contentResolver
             try {
-                if (target != null) {
-                    resolver.openOutputStream(target, "w")?.use { out ->
+                if (s.saveTarget == SaveTarget.FOLDER && s.folderUri != null) {
+                    val tree = Uri.parse(s.folderUri)
+                    val parent = DocumentsContract.buildDocumentUriUsingTree(
+                        tree, DocumentsContract.getTreeDocumentId(tree),
+                    )
+                    val doc = DocumentsContract.createDocument(resolver, parent, "video/mp4", "$name.mp4")
+                        ?: return@withContext false
+                    resolver.openOutputStream(doc, "w")?.use { out ->
                         file.inputStream().use { it.copyTo(out) }
                     } ?: return@withContext false
                 } else {
-                    val name = s.fileName.ifBlank { "ave_" + System.currentTimeMillis() / 1000 }
                     val values = ContentValues().apply {
                         put(MediaStore.Video.Media.DISPLAY_NAME, "$name.mp4")
                         put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
@@ -442,14 +632,13 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 true
             } catch (e: Exception) {
                 false
-            } finally {
-                file.delete()
             }
         }
 
     override fun onCleared() {
         analysisJob?.cancel()
-        transformer?.cancel()
+        exportJob?.cancel()
+        WorkService.end()
         player.release()
     }
 }

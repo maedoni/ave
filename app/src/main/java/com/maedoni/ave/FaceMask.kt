@@ -2,11 +2,6 @@ package com.maedoni.ave
 
 import android.content.Context
 import android.graphics.RectF
-import android.media.MediaCodec
-import android.media.MediaCodecInfo
-import android.media.MediaExtractor
-import android.media.MediaFormat
-import android.net.Uri
 import android.opengl.GLES20
 import androidx.annotation.OptIn
 import androidx.media3.common.VideoFrameProcessingException
@@ -17,13 +12,6 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.BaseGlShaderProgram
 import androidx.media3.effect.GlEffect
 import androidx.media3.effect.GlShaderProgram
-import com.google.android.gms.tasks.Tasks
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.face.FaceDetection
-import com.google.mlkit.vision.face.FaceDetectorOptions
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -81,7 +69,7 @@ data class FaceTrack(
     override fun hashCode(): Int = id * 31 + enabled.hashCode()
 
     companion object {
-        const val LEAD_MS = 200L
+        const val LEAD_MS = 350L
         const val TAIL_MS = 300L
         const val MAX_GAP_MS = 800L
 
@@ -119,116 +107,8 @@ class MaskTimeline(tracks: List<FaceTrack>) {
     }
 }
 
-// ===================== 분석 (폰 안에서, 하드웨어 디코더 + ML Kit) =====================
-
-object FaceAnalyzer {
-    private const val SAMPLE_STEP_US = 150_000L // 초당 약 6~7번 검사
-
-    suspend fun analyze(
-        context: Context,
-        uri: Uri,
-        rotation: Int,
-        displayW: Int,
-        displayH: Int,
-        durationMs: Long,
-        onProgress: (Float) -> Unit,
-    ): List<FaceTrack> = withContext(Dispatchers.Default) {
-        val extractor = MediaExtractor()
-        extractor.setDataSource(context, uri, null)
-        var trackIndex = -1
-        var format: MediaFormat? = null
-        for (i in 0 until extractor.trackCount) {
-            val f = extractor.getTrackFormat(i)
-            if (f.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true) {
-                trackIndex = i; format = f; break
-            }
-        }
-        if (format == null) {
-            extractor.release()
-            throw IllegalStateException("영상 트랙이 없어요")
-        }
-        extractor.selectTrack(trackIndex)
-        val mime = format.getString(MediaFormat.KEY_MIME)!!
-        format.setInteger(
-            MediaFormat.KEY_COLOR_FORMAT,
-            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible,
-        )
-        val codec = MediaCodec.createDecoderByType(mime)
-        codec.configure(format, null, null, 0)
-        codec.start()
-
-        val detector = FaceDetection.getClient(
-            FaceDetectorOptions.Builder()
-                .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
-                .setMinFaceSize(0.05f)
-                .build()
-        )
-        val tracker = SimpleTracker()
-        val durationUs = (durationMs * 1000).coerceAtLeast(1)
-        val info = MediaCodec.BufferInfo()
-        var inputDone = false
-        var nextSampleUs = 0L
-
-        try {
-            while (true) {
-                ensureActive()
-                if (!inputDone) {
-                    val inIdx = codec.dequeueInputBuffer(10_000)
-                    if (inIdx >= 0) {
-                        val buf = codec.getInputBuffer(inIdx)!!
-                        val size = extractor.readSampleData(buf, 0)
-                        if (size < 0) {
-                            codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            inputDone = true
-                        } else {
-                            codec.queueInputBuffer(inIdx, 0, size, extractor.sampleTime, 0)
-                            extractor.advance()
-                        }
-                    }
-                }
-                val outIdx = codec.dequeueOutputBuffer(info, 10_000)
-                if (outIdx >= 0) {
-                    val pts = info.presentationTimeUs
-                    if (info.size > 0 && pts >= nextSampleUs) {
-                        val image = try { codec.getOutputImage(outIdx) } catch (e: Exception) { null }
-                        if (image != null) {
-                            val input = InputImage.fromMediaImage(image, rotation)
-                            val faces = Tasks.await(detector.process(input))
-                            val iw = input.width.toFloat().let { if (rotation % 180 == 0) it else input.height.toFloat() }
-                            val ih = input.height.toFloat().let { if (rotation % 180 == 0) it else input.width.toFloat() }
-                            val normW = if (displayW > 0) displayW.toFloat() else iw
-                            val normH = if (displayH > 0) displayH.toFloat() else ih
-                            val rects = faces.map { f ->
-                                val b = f.boundingBox
-                                RectF(
-                                    (b.left / normW).coerceIn(0f, 1f),
-                                    (b.top / normH).coerceIn(0f, 1f),
-                                    (b.right / normW).coerceIn(0f, 1f),
-                                    (b.bottom / normH).coerceIn(0f, 1f),
-                                )
-                            }
-                            tracker.add(pts / 1000, rects)
-                        }
-                        nextSampleUs = pts + SAMPLE_STEP_US
-                        onProgress((pts.toFloat() / durationUs).coerceIn(0f, 1f))
-                    }
-                    codec.releaseOutputBuffer(outIdx, false)
-                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
-                }
-            }
-        } finally {
-            try { codec.stop() } catch (_: Exception) {}
-            codec.release()
-            extractor.release()
-            detector.close()
-        }
-        onProgress(1f)
-        tracker.result()
-    }
-}
-
 /** 이전 박스와 겹침/거리로 같은 얼굴을 이어 붙이는 단순 추적기 */
-private class SimpleTracker {
+internal class SimpleTracker {
     private class Building(val id: Int) {
         val times = ArrayList<Long>()
         val boxes = ArrayList<RectF>()
