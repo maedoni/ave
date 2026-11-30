@@ -73,6 +73,26 @@ fun ExportSheet(vm: EditorViewModel, onDismiss: () -> Unit, onStart: () -> Unit)
                 )
             }
 
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("얼굴 모자이크", color = Color.White)
+                    Text(
+                        if (vm.faceAnalyzed) "켜 둔 얼굴 ${vm.faceTracks.count { it.enabled }}개를 가려요"
+                        else "가리기 탭에서 '얼굴 찾기'를 먼저 해 주세요",
+                        color = Muted,
+                        fontSize = 12.sp,
+                    )
+                }
+                Switch(
+                    checked = s.maskFaces && vm.faceAnalyzed,
+                    enabled = vm.faceAnalyzed,
+                    onCheckedChange = { vm.settings = s.copy(maskFaces = it) },
+                )
+            }
+
             Label("저장 위치")
             SaveTarget.entries.forEach { t ->
                 Choice(t.label, selected = s.saveTarget == t, fill = true) {

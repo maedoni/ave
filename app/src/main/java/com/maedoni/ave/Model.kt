@@ -27,6 +27,7 @@ data class ExportSettings(
     val resolution: Resolution = Resolution.ORIGINAL,
     val quality: Quality = Quality.NORMAL,
     val keepAudio: Boolean = true,
+    val maskFaces: Boolean = true,
     val saveTarget: SaveTarget = SaveTarget.GALLERY,
     val fileName: String = "",
 )

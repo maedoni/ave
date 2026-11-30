@@ -8,6 +8,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,6 +23,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -40,7 +43,10 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -57,6 +63,7 @@ private enum class Tool { CUT, MASK, VOICE }
 @Composable
 fun EditorScreen(vm: EditorViewModel, onPickNew: () -> Unit) {
     var position by remember { mutableLongStateOf(0L) }
+    var sourcePos by remember { mutableLongStateOf(0L) }
     var playing by remember { mutableStateOf(false) }
     var tool by remember { mutableStateOf(Tool.CUT) }
     var showExport by remember { mutableStateOf(false) }
@@ -64,6 +71,7 @@ fun EditorScreen(vm: EditorViewModel, onPickNew: () -> Unit) {
     LaunchedEffect(Unit) {
         while (true) {
             position = vm.globalPositionMs()
+            sourcePos = vm.sourcePositionMs()
             playing = vm.player.isPlaying
             delay(33)
         }
@@ -98,6 +106,9 @@ fun EditorScreen(vm: EditorViewModel, onPickNew: () -> Unit) {
                 },
                 modifier = Modifier.fillMaxSize(),
             )
+            if (vm.settings.maskFaces && vm.faceAnalyzed) {
+                MaskOverlay(vm = vm, sourceMs = sourcePos)
+            }
             // 화면 탭 = 재생/정지
             Box(
                 Modifier.fillMaxSize()
@@ -140,7 +151,7 @@ fun EditorScreen(vm: EditorViewModel, onPickNew: () -> Unit) {
                 undoEnabled = vm.canUndo,
                 onUndo = vm::undo,
             )
-            Tool.MASK -> ComingSoon("얼굴·부위 가리기는 2단계에서 추가돼요")
+            Tool.MASK -> MaskTool(vm)
             Tool.VOICE -> ComingSoon("목소리 변환은 3단계에서 추가돼요")
         }
 
@@ -276,5 +287,105 @@ private fun MainTab(label: String, selected: Boolean, onClick: () -> Unit) {
             fontSize = 16.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
         )
+    }
+}
+
+/** 미리보기 위에 가림 영역을 모자이크처럼 그린다 (실제 모자이크는 내보낼 때 GPU로 적용) */
+@Composable
+private fun MaskOverlay(vm: EditorViewModel, sourceMs: Long) {
+    val measurer = rememberTextMeasurer()
+    val rects = vm.maskTimeline.rectsAt(sourceMs)
+    Canvas(Modifier.fillMaxSize()) {
+        if (vm.displayWidth <= 0 || vm.displayHeight <= 0) return@Canvas
+        val aspect = vm.displayWidth.toFloat() / vm.displayHeight
+        val boxAspect = size.width / size.height
+        val cw: Float
+        val ch: Float
+        if (boxAspect > aspect) { ch = size.height; cw = ch * aspect } else { cw = size.width; ch = cw / aspect }
+        val ox = (size.width - cw) / 2
+        val oy = (size.height - ch) / 2
+        val cell = 10.dp.toPx()
+        rects.forEach { (id, r) ->
+            val l = ox + r.left * cw
+            val t = oy + r.top * ch
+            val rr = ox + r.right * cw
+            val b = oy + r.bottom * ch
+            var y = t
+            var row = 0
+            while (y < b) {
+                var x = l
+                var col = 0
+                val h = minOf(cell, b - y)
+                while (x < rr) {
+                    val w = minOf(cell, rr - x)
+                    val shade = if ((row + col) % 2 == 0) Color(0xFF3A3A3A) else Color(0xFF555555)
+                    drawRect(shade, Offset(x, y), Size(w, h))
+                    x += cell; col++
+                }
+                y += cell; row++
+            }
+            drawText(
+                measurer,
+                "$id",
+                topLeft = Offset(l + 6f, t + 4f),
+                style = TextStyle(color = Accent, fontSize = 14.sp, fontWeight = FontWeight.Bold),
+            )
+        }
+    }
+}
+
+@Composable
+private fun MaskTool(vm: EditorViewModel) {
+    val progress = vm.analysisProgress
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+        when {
+            progress != null -> {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("얼굴 찾는 중… ${(progress * 100).toInt()}%", color = Color.White, fontSize = 13.sp)
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = vm::cancelAnalysis) { Text("취소", color = Muted) }
+                }
+                LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+            }
+            !vm.faceAnalyzed -> {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "영상 전체에서 얼굴을 찾아\n따라다니는 모자이크를 씌워요",
+                        color = Muted,
+                        fontSize = 12.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(onClick = vm::analyzeFaces) { Text("얼굴 찾기") }
+                }
+            }
+            else -> {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("얼굴 ${vm.faceTracks.size}개 · 숫자 눌러 켜고 끄기", color = Muted, fontSize = 12.sp)
+                    Spacer(Modifier.weight(1f))
+                    val allOn = vm.faceTracks.all { it.enabled }
+                    TextButton(onClick = { vm.setAllTracks(!allOn) }) {
+                        Text(if (allOn) "모두 끄기" else "모두 켜기", color = Accent, fontSize = 12.sp)
+                    }
+                    TextButton(onClick = vm::analyzeFaces) { Text("다시 찾기", color = Muted, fontSize = 12.sp) }
+                }
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    vm.faceTracks.forEach { t ->
+                        val label = "${t.id} · ${"%.1f".format(t.durationMs / 1000f)}초"
+                        val onClick = {
+                            vm.setTrackEnabled(t.id, !t.enabled)
+                            vm.jumpToTrack(t.id)
+                        }
+                        if (t.enabled) {
+                            Button(onClick = onClick) { Text(label, fontSize = 12.sp) }
+                        } else {
+                            OutlinedButton(onClick = onClick) { Text(label, fontSize = 12.sp, color = Muted) }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

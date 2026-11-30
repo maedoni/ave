@@ -29,7 +29,9 @@ import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -49,6 +51,18 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     var displayWidth by mutableIntStateOf(0)
         private set
     var displayHeight by mutableIntStateOf(0)
+        private set
+    private var rotation = 0
+
+    // 얼굴 가리기
+    var faceTracks by mutableStateOf<List<FaceTrack>>(emptyList())
+        private set
+    var faceAnalyzed by mutableStateOf(false)
+        private set
+    var analysisProgress by mutableStateOf<Float?>(null)
+        private set
+    private var analysisJob: Job? = null
+    var maskTimeline: MaskTimeline = MaskTimeline(emptyList())
         private set
 
     var segments by mutableStateOf<List<Segment>>(emptyList())
@@ -82,12 +96,14 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             }
             sourceUri = uri
             sourceDurationMs = dur
+            rotation = ((rot % 360) + 360) % 360 / 90 * 90
             if (rot == 90 || rot == 270) {
                 displayWidth = h; displayHeight = w
             } else {
                 displayWidth = w; displayHeight = h
             }
             segments = listOf(Segment(0, dur))
+            resetFaces()
             undoStack.clear()
             canUndo = false
             settings = settings.copy(fileName = "ave_" + System.currentTimeMillis() / 1000)
@@ -100,6 +116,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun close() {
+        resetFaces()
         player.stop()
         player.clearMediaItems()
         sourceUri = null
@@ -142,6 +159,13 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val idx = player.currentMediaItemIndex.coerceIn(0, segments.lastIndex)
         val before = segments.take(idx).sumOf { it.lengthMs }
         return before + player.currentPosition.coerceIn(0, segments[idx].lengthMs)
+    }
+
+    /** 재생 위치의 원본 영상 기준 시각 */
+    fun sourcePositionMs(): Long {
+        if (segments.isEmpty()) return 0
+        val idx = player.currentMediaItemIndex.coerceIn(0, segments.lastIndex)
+        return segments[idx].startMs + player.currentPosition.coerceIn(0, segments[idx].lengthMs)
     }
 
     fun seekTo(globalMs: Long) {
@@ -232,6 +256,71 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         rebuildPlayer(g)
     }
 
+    // ---------- 얼굴 가리기 ----------
+
+    private fun resetFaces() {
+        analysisJob?.cancel()
+        analysisJob = null
+        analysisProgress = null
+        faceAnalyzed = false
+        setTracks(emptyList())
+    }
+
+    private fun setTracks(list: List<FaceTrack>) {
+        faceTracks = list
+        maskTimeline = MaskTimeline(list)
+    }
+
+    fun analyzeFaces() {
+        val uri = sourceUri ?: return
+        if (analysisJob != null) return
+        player.pause()
+        analysisProgress = 0f
+        analysisJob = viewModelScope.launch {
+            try {
+                val tracks = FaceAnalyzer.analyze(
+                    getApplication(), uri, rotation, displayWidth, displayHeight, sourceDurationMs,
+                ) { p -> analysisProgress = p }
+                setTracks(tracks.sortedByDescending { it.durationMs }
+                    .mapIndexed { i, t -> t.copy(id = i + 1) })
+                faceAnalyzed = true
+                message = if (tracks.isEmpty()) "얼굴을 찾지 못했어요" else "얼굴 ${tracks.size}개를 찾았어요"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message = "얼굴 찾기 실패: ${e.message}"
+            } finally {
+                analysisProgress = null
+                analysisJob = null
+            }
+        }
+    }
+
+    fun cancelAnalysis() {
+        analysisJob?.cancel()
+    }
+
+    fun setTrackEnabled(id: Int, enabled: Boolean) {
+        setTracks(faceTracks.map { if (it.id == id) it.copy(enabled = enabled) else it })
+    }
+
+    fun setAllTracks(enabled: Boolean) {
+        setTracks(faceTracks.map { it.copy(enabled = enabled) })
+    }
+
+    fun jumpToTrack(id: Int) {
+        val t = faceTracks.firstOrNull { it.id == id } ?: return
+        // 원본 시각 → 편집된 타임라인 위치 (잘려 나간 곳이면 가장 가까운 남은 구간)
+        var acc = 0L
+        for (s in segments) {
+            if (t.firstMs < s.endMs) {
+                seekTo(acc + (t.firstMs - s.startMs).coerceAtLeast(0))
+                return
+            }
+            acc += s.lengthMs
+        }
+    }
+
     // ---------- 내보내기 ----------
 
     fun outputSizeNow(): Pair<Int, Int> = outputSize(displayWidth, displayHeight, settings.resolution)
@@ -259,10 +348,14 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 emptyList()
             }
 
+        val mask = maskTimeline
+        val useMask = s.maskFaces && faceAnalyzed && !mask.isEmpty
         val edited = segments.map { seg ->
+            val effects: List<Effect> =
+                if (useMask) listOf<Effect>(MosaicEffect(seg.startMs, mask)) + videoEffects else videoEffects
             EditedMediaItem.Builder(mediaItemFor(seg))
                 .setRemoveAudio(!s.keepAudio)
-                .setEffects(Effects(emptyList(), videoEffects))
+                .setEffects(Effects(emptyList(), effects))
                 .build()
         }
         val composition = Composition.Builder(EditedMediaItemSequence(edited)).build()
@@ -355,6 +448,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         }
 
     override fun onCleared() {
+        analysisJob?.cancel()
         transformer?.cancel()
         player.release()
     }

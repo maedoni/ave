@@ -61,4 +61,7 @@ dependencies {
     implementation("androidx.media3:media3-ui:$media3")
     implementation("androidx.media3:media3-transformer:$media3")
     implementation("androidx.media3:media3-effect:$media3")
+
+    // 얼굴 검출 (모델 내장, 폰 안에서 동작)
+    implementation("com.google.mlkit:face-detection:16.1.7")
 }
