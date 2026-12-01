@@ -25,6 +25,18 @@ enum class SaveTarget(val label: String) {
     FOLDER("내가 고른 폴더 (갤러리에 안 보이게)"),
 }
 
+enum class MaskStyle(val label: String, val shaderMode: Float) {
+    PIXEL("모자이크", 0f),
+    BLUR("블러", 1f),
+    BLACK("검은 박스", 2f),
+}
+
+enum class MaskStrength(val label: String, val divisor: Float) {
+    WEAK("약하게", 40f),
+    MEDIUM("보통", 26f),
+    STRONG("세게", 14f),
+}
+
 enum class OutputVersion(val label: String) {
     FULL("풀버전"),
     TEASER("미리보기판"),
@@ -36,6 +48,8 @@ data class ExportSettings(
     val quality: Quality = Quality.NORMAL,
     val keepAudio: Boolean = true,
     val maskFaces: Boolean = true,
+    val maskStyle: MaskStyle = MaskStyle.PIXEL,
+    val maskStrength: MaskStrength = MaskStrength.MEDIUM,
     val saveTarget: SaveTarget = SaveTarget.GALLERY,
     val folderUri: String? = null,
     val version: OutputVersion = OutputVersion.FULL,

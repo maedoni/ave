@@ -164,9 +164,11 @@ internal class SimpleTracker {
 class MosaicEffect(
     private val segmentStartMs: Long,
     private val timeline: MaskTimeline,
+    private val style: com.maedoni.ave.MaskStyle = com.maedoni.ave.MaskStyle.PIXEL,
+    private val strength: com.maedoni.ave.MaskStrength = com.maedoni.ave.MaskStrength.MEDIUM,
 ) : GlEffect {
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram =
-        MosaicShaderProgram(segmentStartMs, timeline, useHdr)
+        MosaicShaderProgram(segmentStartMs, timeline, style, strength, useHdr)
 
     companion object {
         const val MAX_RECTS = 8
@@ -177,6 +179,8 @@ class MosaicEffect(
 private class MosaicShaderProgram(
     private val segmentStartMs: Long,
     private val timeline: MaskTimeline,
+    private val style: com.maedoni.ave.MaskStyle,
+    private val strength: com.maedoni.ave.MaskStrength,
     useHdr: Boolean,
 ) : BaseGlShaderProgram(useHdr, 1) {
 
@@ -211,8 +215,10 @@ private class MosaicShaderProgram(
             glProgram.use()
             glProgram.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
             glProgram.setFloatsUniform("uTexSize", floatArrayOf(width.toFloat(), height.toFloat()))
-            // 얼굴 크기에 비례한 칸 크기 (최소 12px)
-            glProgram.setFloatUniform("uBlock", max(12f, min(width, height) / 28f))
+            // 화면 크기에 비례한 칸 크기 / 블러 반경
+            val unit = max(8f, min(width, height) / strength.divisor)
+            glProgram.setFloatUniform("uBlock", unit)
+            glProgram.setFloatUniform("uMode", style.shaderMode)
             glProgram.setFloatUniform("uCount", rects.size.toFloat())
             for (i in 0 until MosaicEffect.MAX_RECTS) {
                 val r = rects.getOrNull(i)?.second
@@ -249,6 +255,7 @@ uniform sampler2D uTexSampler;
 uniform vec2 uTexSize;
 uniform float uBlock;
 uniform float uCount;
+uniform float uMode;
 uniform vec4 uRect0;
 uniform vec4 uRect1;
 uniform vec4 uRect2;
@@ -275,6 +282,22 @@ void main() {
   if (uCount > 6.5 && inside(uRect6, p)) hit = true;
   if (uCount > 7.5 && inside(uRect7, p)) hit = true;
   if (hit) {
+    if (uMode > 1.5) {
+      gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+      return;
+    }
+    if (uMode > 0.5) {
+      // 블러: 7x7 샘플 평균
+      vec2 stepv = vec2(uBlock) / uTexSize / 3.0;
+      vec4 acc = vec4(0.0);
+      for (int i = -3; i <= 3; i++) {
+        for (int j = -3; j <= 3; j++) {
+          acc += texture2D(uTexSampler, p + vec2(float(i), float(j)) * stepv);
+        }
+      }
+      gl_FragColor = acc / 49.0;
+      return;
+    }
     vec2 cell = vec2(uBlock) / uTexSize;
     p = (floor(p / cell) + 0.5) * cell;
   }

@@ -21,6 +21,8 @@ import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.ShortBuffer
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -53,6 +55,7 @@ object VideoAnalyzer {
         displayW: Int,
         displayH: Int,
         durationMs: Long,
+        stop: AtomicBoolean,
         onProgress: (Float) -> Unit,
     ): Triple<List<FaceTrack>, LongArray, FloatArray> {
         val workers = when {
@@ -61,13 +64,13 @@ object VideoAnalyzer {
             else -> 3
         }
         val parts = try {
-            runParallel(context, uri, rotation, displayW, displayH, durationMs, workers, onProgress)
+            runParallel(context, uri, rotation, displayW, displayH, durationMs, workers, stop, onProgress)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (workers == 1) throw e
+            if (workers == 1 || stop.get()) throw e
             // 디코더를 여러 개 못 여는 기기면 하나로 다시
-            runParallel(context, uri, rotation, displayW, displayH, durationMs, 1, onProgress)
+            runParallel(context, uri, rotation, displayW, displayH, durationMs, 1, stop, onProgress)
         }
 
         val detections = parts.flatMap { it.detections }.sortedBy { it.first }
@@ -84,7 +87,7 @@ object VideoAnalyzer {
 
     private suspend fun runParallel(
         context: Context, uri: Uri, rotation: Int, displayW: Int, displayH: Int,
-        durationMs: Long, workers: Int, onProgress: (Float) -> Unit,
+        durationMs: Long, workers: Int, stop: AtomicBoolean, onProgress: (Float) -> Unit,
     ): List<Partial> = coroutineScope {
         val chunkUs = durationMs * 1000 / workers
         val progress = FloatArray(workers)
@@ -92,7 +95,7 @@ object VideoAnalyzer {
             async(Dispatchers.Default) {
                 val start = w * chunkUs
                 val end = if (w == workers - 1) Long.MAX_VALUE else (w + 1) * chunkUs
-                scanRange(context, uri, rotation, displayW, displayH, start, end) { p ->
+                scanRange(context, uri, rotation, start, end, stop) { p ->
                     progress[w] = p
                     onProgress(progress.average().toFloat())
                 }
@@ -101,8 +104,8 @@ object VideoAnalyzer {
     }
 
     private suspend fun scanRange(
-        context: Context, uri: Uri, rotation: Int, displayW: Int, displayH: Int,
-        startUs: Long, endUs: Long, onProgress: (Float) -> Unit,
+        context: Context, uri: Uri, rotation: Int,
+        startUs: Long, endUs: Long, stop: AtomicBoolean, onProgress: (Float) -> Unit,
     ): Partial = withContext(Dispatchers.Default) {
         val extractor = MediaExtractor()
         extractor.setDataSource(context, uri, null)
@@ -128,10 +131,13 @@ object VideoAnalyzer {
             MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible,
         )
         val codec = MediaCodec.createDecoderByType(mime)
+        // 조각마다 전용 스레드 → 얼굴 검출이 서로 기다리지 않고 진짜 동시에 돈다
+        val detectExecutor = Executors.newSingleThreadExecutor()
         val detector = FaceDetection.getClient(
             FaceDetectorOptions.Builder()
                 .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
                 .setMinFaceSize(0.05f)
+                .setExecutor(detectExecutor)
                 .build()
         )
         val detections = ArrayList<Pair<Long, List<RectF>>>()
@@ -146,6 +152,7 @@ object VideoAnalyzer {
             codec.start()
             loop@ while (true) {
                 ensureActive()
+                if (stop.get()) throw CancellationException("취소")
                 if (!inputDone) {
                     val inIdx = codec.dequeueInputBuffer(5_000)
                     if (inIdx >= 0) {
@@ -184,12 +191,16 @@ object VideoAnalyzer {
                         }
                         prevGrid = grid
 
-                        // 얼굴
-                        val input = InputImage.fromMediaImage(image, rotation)
+                        // 얼굴: 긴 변 720px로 줄인 사본으로 검출 (원본 그대로 넣는 것보다 몇 배 빠름)
+                        val small = SmallFrame.from(image, 720)
+                        val rects: List<RectF> = if (small == null) emptyList() else {
+                        val input = InputImage.fromByteArray(
+                            small.nv21, small.width, small.height, rotation, InputImage.IMAGE_FORMAT_NV21,
+                        )
                         val faces = Tasks.await(detector.process(input))
-                        val normW = displayW.toFloat().coerceAtLeast(1f)
-                        val normH = displayH.toFloat().coerceAtLeast(1f)
-                        val rects = faces.map { f ->
+                        val normW = (if (rotation % 180 == 0) small.width else small.height).toFloat()
+                        val normH = (if (rotation % 180 == 0) small.height else small.width).toFloat()
+                        faces.map { f ->
                             val b = f.boundingBox
                             RectF(
                                 (b.left / normW).coerceIn(0f, 1f),
@@ -197,6 +208,7 @@ object VideoAnalyzer {
                                 (b.right / normW).coerceIn(0f, 1f),
                                 (b.bottom / normH).coerceIn(0f, 1f),
                             )
+                        }
                         }
                         detections.add(pts / 1000 to rects)
                         foundFace = rects.isNotEmpty()
@@ -212,6 +224,7 @@ object VideoAnalyzer {
             codec.release()
             extractor.release()
             detector.close()
+            detectExecutor.shutdown()
         }
         onProgress(1f)
         Partial(detections, motion)
@@ -247,6 +260,7 @@ object AudioAnalyzer {
         context: Context,
         uri: Uri,
         durationMs: Long,
+        stop: AtomicBoolean,
         onProgress: (Float) -> Unit,
     ): FloatArray = withContext(Dispatchers.Default) {
         val extractor = MediaExtractor()
@@ -281,6 +295,7 @@ object AudioAnalyzer {
             codec.start()
             while (true) {
                 ensureActive()
+                if (stop.get()) throw CancellationException("취소")
                 if (!inputDone) {
                     val inIdx = codec.dequeueInputBuffer(5_000)
                     if (inIdx >= 0) {
@@ -482,5 +497,44 @@ object TeaserBuilder {
             out[i] = s / c
         }
         return out
+    }
+}
+
+/** 디코더 출력(YUV)을 정해진 크기 이하의 NV21로 줄여 복사 */
+class SmallFrame(val nv21: ByteArray, val width: Int, val height: Int) {
+    companion object {
+        fun from(image: android.media.Image, maxSide: Int): SmallFrame? = try {
+            val w = image.width
+            val h = image.height
+            val step = max(1, (max(w, h) + maxSide - 1) / maxSide)
+            val ow = (w / step) and 1.inv()
+            val oh = (h / step) and 1.inv()
+            val out = ByteArray(ow * oh * 3 / 2)
+            val yP = image.planes[0]
+            val uP = image.planes[1]
+            val vP = image.planes[2]
+            val yB = yP.buffer; val uB = uP.buffer; val vB = vP.buffer
+            val yRow = yP.rowStride; val yPix = yP.pixelStride
+            val uRow = uP.rowStride; val uPix = uP.pixelStride
+            val vRow = vP.rowStride; val vPix = vP.pixelStride
+            for (y in 0 until oh) {
+                val row = y * step * yRow
+                val o = y * ow
+                for (x in 0 until ow) out[o + x] = yB.get(row + x * step * yPix)
+            }
+            val base = ow * oh
+            for (y in 0 until oh / 2) {
+                val sy = y * step
+                val o = base + y * ow
+                for (x in 0 until ow / 2) {
+                    val sx = x * step
+                    out[o + 2 * x] = vB.get(sy * vRow + sx * vPix)
+                    out[o + 2 * x + 1] = uB.get(sy * uRow + sx * uPix)
+                }
+            }
+            SmallFrame(out, ow, oh)
+        } catch (e: Exception) {
+            null
+        }
     }
 }

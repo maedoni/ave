@@ -53,6 +53,8 @@ import androidx.media3.ui.PlayerView
 import com.maedoni.ave.EditorViewModel
 import android.os.SystemClock
 import com.maedoni.ave.EditMode
+import com.maedoni.ave.MaskStrength
+import com.maedoni.ave.MaskStyle
 import com.maedoni.ave.formatElapsed
 import com.maedoni.ave.formatTime
 import kotlinx.coroutines.delay
@@ -99,7 +101,7 @@ fun EditorScreen(vm: EditorViewModel, onPickNew: () -> Unit) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    "분석 중 ${(p * 100).toInt()}% · ${formatElapsed(nowMs - vm.workStartedAt)} · 앱을 내려도 계속돼요",
+                    "분석 중 ${(p * 100).toInt()}% · " + speedText(p, nowMs - vm.workStartedAt, vm.sourceDurationMs),
                     color = Color.White, fontSize = 12.sp, modifier = Modifier.weight(1f),
                 )
                 TextButton(onClick = vm::cancelAnalysis) { Text("취소", color = Muted, fontSize = 12.sp) }
@@ -222,7 +224,7 @@ fun EditorScreen(vm: EditorViewModel, onPickNew: () -> Unit) {
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "${formatElapsed(nowMs - vm.workStartedAt)} 경과 · 앱을 내려도 계속돼요",
+                        speedText(p / 100f, nowMs - vm.workStartedAt, null),
                         color = Muted, fontSize = 12.sp,
                     )
                 }
@@ -338,12 +340,21 @@ private fun MaskOverlay(vm: EditorViewModel, sourceMs: Long) {
         if (boxAspect > aspect) { ch = size.height; cw = ch * aspect } else { cw = size.width; ch = cw / aspect }
         val ox = (size.width - cw) / 2
         val oy = (size.height - ch) / 2
-        val cell = 10.dp.toPx()
+        val style = vm.settings.maskStyle
+        val cell = (minOf(cw, ch) / vm.settings.maskStrength.divisor).coerceAtLeast(4.dp.toPx())
         rects.forEach { (id, r) ->
             val l = ox + r.left * cw
             val t = oy + r.top * ch
             val rr = ox + r.right * cw
             val b = oy + r.bottom * ch
+            if (style == MaskStyle.BLACK) {
+                drawRect(Color.Black, Offset(l, t), Size(rr - l, b - t))
+            } else if (style == MaskStyle.BLUR) {
+                drawRoundRect(
+                    Color(0xE0707070), Offset(l, t), Size(rr - l, b - t),
+                    cornerRadius = CornerRadius(cell, cell),
+                )
+            } else {
             var y = t
             var row = 0
             while (y < b) {
@@ -357,6 +368,7 @@ private fun MaskOverlay(vm: EditorViewModel, sourceMs: Long) {
                     x += cell; col++
                 }
                 y += cell; row++
+            }
             }
             drawText(
                 measurer,
@@ -397,6 +409,7 @@ private fun MaskTool(vm: EditorViewModel) {
                     }
                     TextButton(onClick = vm::analyze) { Text("다시 분석", color = Muted, fontSize = 12.sp) }
                 }
+                MaskStyleRow(vm)
                 Row(
                     Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -436,5 +449,51 @@ private fun ModeToggle(vm: EditorViewModel) {
                 Text(m.label, color = if (selected) Color.Black else Muted, fontSize = 13.sp)
             }
         }
+    }
+}
+
+/** 진행률 + 경과 + 배속 + 남은 시간 */
+private fun speedText(p: Float, elapsedMs: Long, videoMs: Long?): String {
+    val parts = mutableListOf(formatElapsed(elapsedMs))
+    if (p > 0.02f && elapsedMs > 3000) {
+        if (videoMs != null && videoMs > 0) {
+            val speed = p * videoMs / elapsedMs.toFloat()
+            parts.add("%.1f배속".format(speed))
+        }
+        val remain = (elapsedMs * (1 - p) / p).toLong()
+        parts.add("남은 시간 약 ${formatElapsed(remain)}")
+    }
+    return parts.joinToString(" · ")
+}
+
+@Composable
+private fun MaskStyleRow(vm: EditorViewModel) {
+    val s = vm.settings
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        MaskStyle.entries.forEach { st ->
+            SmallChip(st.label, s.maskStyle == st) { vm.settings = s.copy(maskStyle = st) }
+        }
+        if (s.maskStyle != MaskStyle.BLACK) {
+            Text("|", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 4.dp))
+            MaskStrength.entries.forEach { m ->
+                SmallChip(m.label, s.maskStrength == m) { vm.settings = s.copy(maskStrength = m) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SmallChip(text: String, selected: Boolean, onClick: () -> Unit) {
+    TextButton(onClick = onClick) {
+        Text(
+            text,
+            color = if (selected) Accent else Muted,
+            fontSize = 12.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+        )
     }
 }

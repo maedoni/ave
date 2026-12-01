@@ -42,7 +42,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -95,6 +97,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     var workStartedAt by mutableLongStateOf(0L)
         private set
     private var analysisJob: Job? = null
+    private var analysisStop: AtomicBoolean? = null
 
     // ---------- 내보내기 ----------
     private var _settings by mutableStateOf(loadSettings())
@@ -345,10 +348,13 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         analysisProgress = 0f
         workStartedAt = SystemClock.elapsedRealtime()
         WorkService.begin(app, "분석 중")
+        val stop = AtomicBoolean(false)
+        analysisStop = stop
         analysisJob = viewModelScope.launch {
             var vp = 0f
             var ap = 0f
             fun report() {
+                if (stop.get()) return // 취소된 뒤 늦게 들어온 진행률은 무시
                 val p = vp * 0.85f + ap * 0.15f
                 analysisProgress = p
                 WorkService.update("분석 중", (p * 100).toInt())
@@ -356,12 +362,12 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val video = async {
                     VideoAnalyzer.analyze(
-                        app, uri, rotation, displayWidth, displayHeight, sourceDurationMs,
+                        app, uri, rotation, displayWidth, displayHeight, sourceDurationMs, stop,
                     ) { p -> vp = p; report() }
                 }
                 val audio = async {
                     try {
-                        AudioAnalyzer.analyze(app, uri, sourceDurationMs) { p -> ap = p; report() }
+                        AudioAnalyzer.analyze(app, uri, sourceDurationMs, stop) { p -> ap = p; report() }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -369,6 +375,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 val (tracks, mt, mv) = video.await()
+                if (stop.get()) return@launch
                 val voice = audio.await()
                 val numbered = tracks.sortedByDescending { it.durationMs }
                     .mapIndexed { i, t -> t.copy(id = i + 1) }
@@ -383,15 +390,25 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 message = "분석 실패: ${e.message}"
             } finally {
-                analysisProgress = null
-                analysisJob = null
-                WorkService.end()
+                // 취소로 이미 정리됐으면(다른 분석이 새로 시작됐을 수도) 건드리지 않음
+                if (analysisStop === stop) {
+                    analysisStop = null
+                    analysisProgress = null
+                    analysisJob = null
+                    WorkService.end()
+                }
             }
         }
     }
 
+    /** 즉시 멈춤: 화면·알림은 바로 정리하고, 돌던 스레드는 다음 확인 지점에서 빠져나감 */
     fun cancelAnalysis() {
+        analysisStop?.set(true)
         analysisJob?.cancel()
+        analysisStop = null
+        analysisJob = null
+        analysisProgress = null
+        WorkService.end()
         message = "분석을 취소했어요"
     }
 
@@ -425,6 +442,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             quality = e("q", Quality.entries.toTypedArray(), Quality.NORMAL),
             keepAudio = prefs.getBoolean("audio", true),
             maskFaces = prefs.getBoolean("mask", true),
+            maskStyle = e("mstyle", MaskStyle.entries.toTypedArray(), MaskStyle.PIXEL),
+            maskStrength = e("mstr", MaskStrength.entries.toTypedArray(), MaskStrength.MEDIUM),
             saveTarget = e("target", SaveTarget.entries.toTypedArray(), SaveTarget.GALLERY),
             folderUri = prefs.getString("folder", null),
             version = e("ver", OutputVersion.entries.toTypedArray(), OutputVersion.FULL),
@@ -437,6 +456,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             .putString("q", s.quality.name)
             .putBoolean("audio", s.keepAudio)
             .putBoolean("mask", s.maskFaces)
+            .putString("mstyle", s.maskStyle.name)
+            .putString("mstr", s.maskStrength.name)
             .putString("target", s.saveTarget.name)
             .putString("folder", s.folderUri)
             .putString("ver", s.version.name)
@@ -520,15 +541,20 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 message = "만들기 실패: ${e.message}"
             } finally {
-                exportProgress = null
-                exportJob = null
-                WorkService.end()
+                if (exportJob === coroutineContext[Job]) {
+                    exportProgress = null
+                    exportJob = null
+                    WorkService.end()
+                }
             }
         }
     }
 
     fun cancelExport() {
         exportJob?.cancel()
+        exportJob = null
+        exportProgress = null
+        WorkService.end()
     }
 
     private suspend fun runTransformer(
@@ -547,7 +573,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val useMask = s.maskFaces && analyzed && !mask.isEmpty
         val edited = segs.map { seg ->
             val effects: List<Effect> =
-                if (useMask) listOf<Effect>(MosaicEffect(seg.startMs, mask)) + videoEffects else videoEffects
+                if (useMask) listOf<Effect>(MosaicEffect(seg.startMs, mask, s.maskStyle, s.maskStrength)) + videoEffects
+                else videoEffects
             EditedMediaItem.Builder(mediaItemFor(seg))
                 .setRemoveAudio(!s.keepAudio)
                 .setEffects(Effects(emptyList(), effects))

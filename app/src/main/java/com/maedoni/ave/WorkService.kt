@@ -76,7 +76,7 @@ class WorkService : Service() {
             .setContentTitle("Ave · ${s.title}")
             .setContentText("${s.percent}%")
             .setProgress(100, s.percent, false)
-            .setOngoing(true)
+            .setOngoing(false) // 안드로이드 13+: 스와이프로 지울 수 있음 (작업은 계속됨)
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setContentIntent(open)
@@ -110,8 +110,8 @@ class WorkService : Service() {
         }
 
         fun update(title: String, percent: Int) {
-            val now = current.value
-            if (now == null || now.percent != percent || now.title != title) {
+            val now = current.value ?: return // 이미 끝났거나 취소된 작업이면 알림을 되살리지 않음
+            if (now.percent != percent || now.title != title) {
                 current.value = WorkStatus(title, percent)
             }
         }
